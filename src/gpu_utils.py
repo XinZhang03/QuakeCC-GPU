@@ -4,14 +4,15 @@ from collections import defaultdict
 import json
 import multiprocessing as mp
 import os
+import io
+import time
 
 import numpy as np
 from numcodecs import Blosc
-from obspy import UTCDateTime, read
+from obspy import Stream, UTCDateTime, read
 from obspy.signal.filter import bandpass, highpass, lowpass
 from scipy.interpolate import InterpolatedUnivariateSpline
-import torch
-import torch.nn.functional as F
+from scipy.spatial import cKDTree
 import zarr
 from tqdm import tqdm
 
@@ -33,6 +34,8 @@ _PAIR_BUILD_DEP = None
 _PAIR_BUILD_IS_TEMP = None
 _PAIR_BUILD_STATION_SETS = None
 _PAIR_BUILD_PARAMS = None
+_PAIR_BUILD_TREE = None
+_PAIR_BUILD_COORDS = None
 
 _NATIVE_EVENT_BITS = 20
 _NATIVE_STATION_PHASE_BITS = 11
@@ -130,25 +133,63 @@ def build_station_day_tasks(event_list, data_dir):
     return tasks
 
 
-def _extract_phase_window(traces, starttime, endtime, phase_time, spec, samp_rate, native_rate, freq_band):
+def _gap_aware_filter_start(gap_mask, native_rate, samp_rate, filter_start_idx, start_idx, end_idx):
+    """Return a gap-free filter start index (target samples), or None if the window overlaps a gap.
+
+    ``gap_mask`` is a boolean array in native samples (True = missing data).  The phase window
+    itself (plus the interpolation stencil) must be gap-free.  If a gap falls inside the filter
+    warm-up interval, the warm-up is shortened so it starts after the gap.
+    """
+    if gap_mask is None:
+        return filter_start_idx
+    ratio = native_rate / samp_rate
+    win_lo = max(0, int(np.floor(start_idx * ratio)) - 8)
+    win_hi = min(len(gap_mask), int(np.ceil(end_idx * ratio)) + 9)
+    if gap_mask[win_lo:win_hi].any():
+        return None
+    warm_lo = max(0, int(np.floor(filter_start_idx * ratio)))
+    warm_gaps = np.flatnonzero(gap_mask[warm_lo:win_lo])
+    if warm_gaps.size:
+        last_gap_native = warm_lo + int(warm_gaps[-1]) + 1 + 8
+        filter_start_idx = max(filter_start_idx, int(np.ceil(last_gap_native / ratio)))
+    return min(filter_start_idx, start_idx)
+
+
+def _extract_phase_window(
+    traces, starttime, endtime, phase_time, spec, samp_rate, native_rate, freq_band, gap_mask=None
+):
+    """Cut one filtered phase window.
+
+    Returns ``(window, valid, shift)`` where ``shift`` is the sub-sample residual (seconds)
+    between the actual first sample of the cut window and the nominal start
+    ``phase_time - data_win[0]``.  Picks are not on the sample grid, so the window start is
+    rounded; the GPU stage adds ``shift_a - shift_b`` to dt to remove this rounding error.
+    """
     n_channels = len(spec["channels"])
     window = np.zeros((n_channels, spec["data_npts"]), dtype=np.float32)
     if phase_time == -1:
-        return window, False
+        return window, False, 0.0
 
     t0 = phase_time - spec["data_win"][0]
     t1 = phase_time + spec["data_win"][1]
     if t0 < starttime or t1 > endtime:
-        return window, False
+        return window, False, 0.0
 
-    start_idx = int(round((t0 - starttime) * samp_rate))
+    exact_start = (t0 - starttime) * samp_rate
+    start_idx = int(round(exact_start))
     end_idx = start_idx + spec["data_npts"]
     if start_idx < 0 or end_idx > int((endtime - starttime) * samp_rate) + 1:
-        return window, False
+        return window, False, 0.0
+    shift = (start_idx - exact_start) / samp_rate
 
     # Match the original full-day filter with a warm-up interval, but only
     # interpolate and filter the samples needed for this phase window.
     filter_start_idx = max(0, start_idx - int(20 * samp_rate))
+    filter_start_idx = _gap_aware_filter_start(
+        gap_mask, native_rate, samp_rate, filter_start_idx, start_idx, end_idx
+    )
+    if filter_start_idx is None:
+        return window, False, 0.0
     target_indices = np.arange(filter_start_idx, end_idx, dtype=np.float64)
     if native_rate == samp_rate:
         segment = traces[spec["channels"], filter_start_idx:end_idx]
@@ -171,18 +212,72 @@ def _extract_phase_window(traces, starttime, endtime, phase_time, spec, samp_rat
         segment = lowpass(segment, freq=freq_max, df=samp_rate)
 
     window[:] = segment[:, start_idx - filter_start_idx:]
-    return window, True
+    return window, True, shift
+
+
+def _read_station_day_stream(stream_paths):
+    """Read three component files, merge gaps/overlaps, and return (stream, gap_mask).
+
+    Gaps are filled with each trace's mean (so detrend/taper behave) and reported in a boolean
+    native-sample mask; phase windows overlapping a gap are rejected later instead of dropping
+    the whole station-day.
+    """
+    stream = Stream()
+    for path in stream_paths:
+        # Sequential station-day reads, capped at 16 MiB/s per worker.
+        raw = io.BytesIO()
+        with open(path, "rb") as source:
+            while True:
+                started = time.monotonic()
+                block = source.read(1024 * 1024)
+                if not block:
+                    break
+                raw.write(block)
+                time.sleep(max(0, len(block) / (16 * 1024**2) - (time.monotonic() - started)))
+        raw.seek(0)
+        stream += read(raw, format="MSEED")
+    stream.merge(method=1, fill_value=None)
+    by_component = {tr.stats.channel[-1].upper(): tr for tr in stream}
+    if len(stream) != 3 or set(by_component) != {"E", "N", "Z"}:
+        return None, None
+    stream.traces = [by_component[c] for c in ("E", "N", "Z")]
+    if len(stream) != 3:
+        return None, None
+    rates = {float(tr.stats.sampling_rate) for tr in stream}
+    if len(rates) != 1:
+        return None, None
+
+    start_time = max(tr.stats.starttime for tr in stream)
+    end_time = min(tr.stats.endtime for tr in stream)
+    if start_time >= end_time:
+        return None, None
+    stream = stream.slice(start_time, end_time)
+    if len(stream) != 3:
+        return None, None
+
+    masks = []
+    for tr in stream:
+        data = tr.data
+        if np.ma.isMaskedArray(data):
+            mask = np.ma.getmaskarray(data)
+            valid = data.compressed()
+            fill = float(valid.mean()) if valid.size else 0.0
+            tr.data = np.ma.filled(data.astype(np.float64), fill)
+        else:
+            mask = np.zeros(len(data), dtype=bool)
+        masks.append(mask)
+    npts = min(len(mask) for mask in masks)
+    gap_mask = np.any(np.stack([mask[:npts] for mask in masks]), axis=0)
+    return stream, (gap_mask if gap_mask.any() else None)
 
 
 def process_station_day_task(task, cfg, phase_specs):
     try:
-        stream = read(task["stream_paths"][0])
-        stream += read(task["stream_paths"][1])
-        stream += read(task["stream_paths"][2])
-    except Exception:
-        return None
-
-    if len(stream) != 3:
+        stream, gap_mask = _read_station_day_stream(task["stream_paths"])
+    except Exception as exc:
+        print("Read failed", task["station"], task["date_code"], exc, flush=True)
+        raise
+    if stream is None:
         return None
 
     try:
@@ -199,6 +294,8 @@ def process_station_day_task(task, cfg, phase_specs):
         tr.data[:npts].astype(np.float32, copy=False)
         for tr in stream
     ])
+    if gap_mask is not None:
+        gap_mask = gap_mask[:npts]
     starttime = stream[0].stats.starttime
     endtime = stream[0].stats.endtime
 
@@ -207,11 +304,13 @@ def process_station_day_task(task, cfg, phase_specs):
     ts_rel = []
     has_p = []
     has_s = []
+    p_shift = []
+    s_shift = []
     p_data = []
     s_data = []
 
     for request in task["requests"]:
-        p_window, valid_p = _extract_phase_window(
+        p_window, valid_p, shift_p = _extract_phase_window(
             traces=traces,
             starttime=starttime,
             endtime=endtime,
@@ -220,8 +319,9 @@ def process_station_day_task(task, cfg, phase_specs):
             samp_rate=cfg.samp_rate,
             native_rate=native_rate,
             freq_band=cfg.freq_band,
+            gap_mask=gap_mask,
         )
-        s_window, valid_s = _extract_phase_window(
+        s_window, valid_s, shift_s = _extract_phase_window(
             traces=traces,
             starttime=starttime,
             endtime=endtime,
@@ -230,6 +330,7 @@ def process_station_day_task(task, cfg, phase_specs):
             samp_rate=cfg.samp_rate,
             native_rate=native_rate,
             freq_band=cfg.freq_band,
+            gap_mask=gap_mask,
         )
         if not (valid_p or valid_s):
             continue
@@ -239,6 +340,8 @@ def process_station_day_task(task, cfg, phase_specs):
         ts_rel.append(float(request["ts"] - request["ot"]) if request["ts"] != -1 else -1.0)
         has_p.append(valid_p)
         has_s.append(valid_s)
+        p_shift.append(shift_p)
+        s_shift.append(shift_s)
         p_data.append(p_window)
         s_data.append(s_window)
 
@@ -252,6 +355,8 @@ def process_station_day_task(task, cfg, phase_specs):
         "ts_rel": np.asarray(ts_rel, dtype=np.float32),
         "has_p": np.asarray(has_p, dtype=np.uint8),
         "has_s": np.asarray(has_s, dtype=np.uint8),
+        "p_shift": np.asarray(p_shift, dtype=np.float32),
+        "s_shift": np.asarray(s_shift, dtype=np.float32),
         "p_data": np.stack(p_data).astype(np.float32, copy=False),
         "s_data": np.stack(s_data).astype(np.float32, copy=False),
     }
@@ -331,9 +436,22 @@ def load_station_day_checkpoint(path):
             "ts_rel": stored["ts_rel"],
             "has_p": stored["has_p"],
             "has_s": stored["has_s"],
+            "p_shift": stored["p_shift"],
+            "s_shift": stored["s_shift"],
             "p_data": stored["p_data"],
             "s_data": stored["s_data"],
         }
+
+
+_SCALAR_FIELDS = (
+    ("event_id", "U32"),
+    ("tp_rel", "f4"),
+    ("ts_rel", "f4"),
+    ("has_p", "u1"),
+    ("has_s", "u1"),
+    ("p_shift", "f4"),
+    ("s_shift", "f4"),
+)
 
 
 class StationPhaseWriter:
@@ -364,11 +482,8 @@ class StationPhaseWriter:
         n_add = len(station_batch["event_id"])
 
         if "event_id" not in grp:
-            grp.create_dataset("event_id", shape=(0,), chunks=(self.chunk_rows,), dtype="U32")
-            grp.create_dataset("tp_rel", shape=(0,), chunks=(self.chunk_rows,), dtype="f4")
-            grp.create_dataset("ts_rel", shape=(0,), chunks=(self.chunk_rows,), dtype="f4")
-            grp.create_dataset("has_p", shape=(0,), chunks=(self.chunk_rows,), dtype="u1")
-            grp.create_dataset("has_s", shape=(0,), chunks=(self.chunk_rows,), dtype="u1")
+            for key, dtype in _SCALAR_FIELDS:
+                grp.create_dataset(key, shape=(0,), chunks=(self.chunk_rows,), dtype=dtype)
             grp.create_dataset(
                 "p_data",
                 shape=(0, len(self.phase_specs["P"]["channels"]), self.phase_specs["P"]["data_npts"]),
@@ -386,19 +501,13 @@ class StationPhaseWriter:
 
         n_old = grp["event_id"].shape[0]
         n_new = n_old + n_add
-        grp["event_id"].resize((n_new,))
-        grp["tp_rel"].resize((n_new,))
-        grp["ts_rel"].resize((n_new,))
-        grp["has_p"].resize((n_new,))
-        grp["has_s"].resize((n_new,))
+        for key, _ in _SCALAR_FIELDS:
+            grp[key].resize((n_new,))
         grp["p_data"].resize((n_new, len(self.phase_specs["P"]["channels"]), self.phase_specs["P"]["data_npts"]))
         grp["s_data"].resize((n_new, len(self.phase_specs["S"]["channels"]), self.phase_specs["S"]["data_npts"]))
 
-        grp["event_id"][n_old:n_new] = station_batch["event_id"]
-        grp["tp_rel"][n_old:n_new] = station_batch["tp_rel"]
-        grp["ts_rel"][n_old:n_new] = station_batch["ts_rel"]
-        grp["has_p"][n_old:n_new] = station_batch["has_p"]
-        grp["has_s"][n_old:n_new] = station_batch["has_s"]
+        for key, _ in _SCALAR_FIELDS:
+            grp[key][n_old:n_new] = station_batch[key]
         grp["p_data"][n_old:n_new] = station_batch["p_data"]
         grp["s_data"][n_old:n_new] = station_batch["s_data"]
 
@@ -408,11 +517,8 @@ class StationPhaseWriter:
         s_channels = len(self.phase_specs["S"]["channels"])
         p_npts = self.phase_specs["P"]["data_npts"]
         s_npts = self.phase_specs["S"]["data_npts"]
-        grp.create_dataset("event_id", shape=(total_rows,), chunks=(self.chunk_rows,), dtype="U32")
-        grp.create_dataset("tp_rel", shape=(total_rows,), chunks=(self.chunk_rows,), dtype="f4")
-        grp.create_dataset("ts_rel", shape=(total_rows,), chunks=(self.chunk_rows,), dtype="f4")
-        grp.create_dataset("has_p", shape=(total_rows,), chunks=(self.chunk_rows,), dtype="u1")
-        grp.create_dataset("has_s", shape=(total_rows,), chunks=(self.chunk_rows,), dtype="u1")
+        for key, dtype in _SCALAR_FIELDS:
+            grp.create_dataset(key, shape=(total_rows,), chunks=(self.chunk_rows,), dtype=dtype)
         grp.create_dataset(
             "p_data",
             shape=(total_rows, p_channels, p_npts),
@@ -428,22 +534,18 @@ class StationPhaseWriter:
             compressor=self.compressor,
         )
 
-        buffer = {
-            "event_id": np.empty(self.chunk_rows, dtype="U32"),
-            "tp_rel": np.empty(self.chunk_rows, dtype=np.float32),
-            "ts_rel": np.empty(self.chunk_rows, dtype=np.float32),
-            "has_p": np.empty(self.chunk_rows, dtype=np.uint8),
-            "has_s": np.empty(self.chunk_rows, dtype=np.uint8),
+        buffer = {key: np.empty(self.chunk_rows, dtype=dtype) for key, dtype in _SCALAR_FIELDS}
+        buffer.update({
             "p_data": np.empty((self.chunk_rows, p_channels, p_npts), dtype=np.float32),
             "s_data": np.empty((self.chunk_rows, s_channels, s_npts), dtype=np.float32),
-        }
+        })
         output_offset = 0
         buffered_rows = 0
 
         def flush_buffer(n_rows):
             nonlocal output_offset
             end = output_offset + n_rows
-            for key in ("event_id", "tp_rel", "ts_rel", "has_p", "has_s", "p_data", "s_data"):
+            for key in buffer:
                 grp[key][output_offset:end] = buffer[key][:n_rows]
             output_offset = end
 
@@ -498,7 +600,15 @@ def _utc_timestamp(value):
 def build_event_records(phase_file, event_station_map, cfg):
     records = []
     for evid, event_name, event_loc, pha_dict_pick in tqdm(iter_fpha(phase_file), desc="Reading phase file"):
-        event_rows = event_station_map.get(event_name, {})
+        evid_str = str(evid)
+        if event_name in event_station_map:
+            waveform_id = str(event_name)
+            event_rows = event_station_map[event_name]
+        elif evid_str in event_station_map:
+            waveform_id = evid_str
+            event_rows = event_station_map[evid_str]
+        else:
+            continue
         available_stations = [
             station for station in pha_dict_pick.keys() if station in event_rows
         ]
@@ -508,8 +618,8 @@ def build_event_records(phase_file, event_station_map, cfg):
         station_list = sorted(available_stations)
         records.append(
             {
-                "evid": str(evid),
-                "waveform_id": str(event_name),
+                "evid": evid_str,
+                "waveform_id": waveform_id,
                 "ot_ts": _utc_timestamp(ot),
                 "lat": float(lat),
                 "lon": float(lon),
@@ -547,7 +657,21 @@ def build_candidate_pairs(records, cfg):
         "cal_win": float(cfg.cal_win),
     }
 
-    init_args = (ot, lat, lon, dep, is_temp, station_sets, params)
+    # Build a 3D KD-tree in normalized coordinates using the minimum cos(lat) across the catalog
+    # so Chebyshev (L_inf) radius 1.0 is a guaranteed superset of the per-event box query.
+    loc_scale = max(params["loc_dev_thres"], 1e-9)
+    dep_scale = max(params["dep_dev_thres"], 1e-9)
+    cos_min = max(float(np.min(np.cos(lat * np.pi / 180.0))), 1e-6)
+    coords = np.column_stack(
+        (
+            111.0 * lon * cos_min / loc_scale,
+            111.0 * lat / loc_scale,
+            dep / dep_scale,
+        )
+    )
+    tree = cKDTree(coords)
+
+    init_args = (ot, lat, lon, dep, is_temp, station_sets, params, coords, tree)
     pair_chunks = []
     if num_workers <= 1 or len(index_chunks) == 1:
         _init_pair_build_worker(*init_args)
@@ -558,9 +682,11 @@ def build_candidate_pairs(records, cfg):
     else:
         try:
             ctx = mp.get_context("fork")
+            worker_init_args = init_args
         except ValueError:
             ctx = mp.get_context()
-        with ctx.Pool(processes=num_workers, initializer=_init_pair_build_worker, initargs=init_args) as pool:
+            worker_init_args = (ot, lat, lon, dep, is_temp, station_sets, params, coords, None)
+        with ctx.Pool(processes=num_workers, initializer=_init_pair_build_worker, initargs=worker_init_args) as pool:
             iterator = pool.imap_unordered(_build_candidate_pairs_chunk, index_chunks, chunksize=1)
             for pair_arr in tqdm(iterator, total=len(index_chunks), desc="Building pairs", unit="chunk"):
                 if pair_arr.size:
@@ -575,7 +701,7 @@ def build_candidate_pairs(records, cfg):
     return np.unique(pair_array, axis=0)
 
 
-def _init_pair_build_worker(ot, lat, lon, dep, is_temp, station_sets, params):
+def _init_pair_build_worker(ot, lat, lon, dep, is_temp, station_sets, params, coords, tree=None):
     global _PAIR_BUILD_OT
     global _PAIR_BUILD_LAT
     global _PAIR_BUILD_LON
@@ -583,6 +709,8 @@ def _init_pair_build_worker(ot, lat, lon, dep, is_temp, station_sets, params):
     global _PAIR_BUILD_IS_TEMP
     global _PAIR_BUILD_STATION_SETS
     global _PAIR_BUILD_PARAMS
+    global _PAIR_BUILD_COORDS
+    global _PAIR_BUILD_TREE
 
     _PAIR_BUILD_OT = ot
     _PAIR_BUILD_LAT = lat
@@ -591,6 +719,8 @@ def _init_pair_build_worker(ot, lat, lon, dep, is_temp, station_sets, params):
     _PAIR_BUILD_IS_TEMP = is_temp
     _PAIR_BUILD_STATION_SETS = station_sets
     _PAIR_BUILD_PARAMS = params
+    _PAIR_BUILD_COORDS = coords
+    _PAIR_BUILD_TREE = tree if tree is not None else cKDTree(coords)
 
 
 def _build_candidate_pairs_chunk(index_range):
@@ -612,16 +742,21 @@ def _build_candidate_pairs_for_event(index):
     dep = _PAIR_BUILD_DEP[index]
     ot = _PAIR_BUILD_OT[index]
 
+    raw_candidates = _PAIR_BUILD_TREE.query_ball_point(_PAIR_BUILD_COORDS[index], r=1.0, p=np.inf)
+    if not raw_candidates:
+        return np.empty((0, 2), dtype=np.int32)
+    raw_idx = np.asarray(raw_candidates, dtype=np.int32)
+
     cos_lat = np.cos(lat * np.pi / 180.0)
-    cond_lat = 111.0 * np.abs(_PAIR_BUILD_LAT - lat) < params["loc_dev_thres"]
-    cond_lon = 111.0 * np.abs(_PAIR_BUILD_LON - lon) * cos_lat < params["loc_dev_thres"]
-    cond_dep = np.abs(_PAIR_BUILD_DEP - dep) < params["dep_dev_thres"]
-    cond_time = np.abs(_PAIR_BUILD_OT - ot) / 86400.0 <= params["cal_win"]
+    cond_lat = 111.0 * np.abs(_PAIR_BUILD_LAT[raw_idx] - lat) < params["loc_dev_thres"]
+    cond_lon = 111.0 * np.abs(_PAIR_BUILD_LON[raw_idx] - lon) * cos_lat < params["loc_dev_thres"]
+    cond_dep = np.abs(_PAIR_BUILD_DEP[raw_idx] - dep) < params["dep_dev_thres"]
+    cond_time = np.abs(_PAIR_BUILD_OT[raw_idx] - ot) / 86400.0 <= params["cal_win"]
     cond_loc = cond_lat & cond_lon & cond_dep & cond_time
     if _PAIR_BUILD_IS_TEMP[index] != 1:
-        cond_loc = cond_loc & (_PAIR_BUILD_IS_TEMP == 1)
+        cond_loc = cond_loc & (_PAIR_BUILD_IS_TEMP[raw_idx] == 1)
 
-    candidate_indices = np.flatnonzero(cond_loc)
+    candidate_indices = raw_idx[cond_loc]
     if len(candidate_indices) == 0:
         return np.empty((0, 2), dtype=np.int32)
 
@@ -1054,437 +1189,10 @@ def get_station_pair_counts(manifest):
     return {station: int(info["num_pairs"]) for station, info in manifest.get("stations", {}).items()}
 
 
-def _station_arrays_from_group(station_group):
-    return {
-        "tp_rel": station_group["tp_rel"][:].astype(np.float32, copy=False),
-        "ts_rel": station_group["ts_rel"][:].astype(np.float32, copy=False),
-        "has_p": station_group["has_p"][:].astype(bool, copy=False),
-        "has_s": station_group["has_s"][:].astype(bool, copy=False),
-        "p_data": station_group["p_data"][:].astype(np.float32, copy=False),
-        "s_data": station_group["s_data"][:].astype(np.float32, copy=False),
-    }
+def run_station_gpu_worker(*args, **kwargs):
+    from gpu_cc import run_station_gpu_worker as _impl
 
-
-def _device_dtype(dtype_name):
-    dtype_name = str(dtype_name).lower()
-    if dtype_name == "float16":
-        return torch.float16
-    if dtype_name == "bfloat16":
-        return torch.bfloat16
-    return torch.float32
-
-
-def _to_device(array, device, dtype):
-    tensor = torch.from_numpy(np.ascontiguousarray(array))
-    if device.type == "cuda":
-        tensor = tensor.pin_memory()
-    return tensor.to(device=device, dtype=dtype, non_blocking=(device.type == "cuda"))
-
-
-def _to_device_once(array, device, dtype):
-    tensor = torch.from_numpy(np.ascontiguousarray(array))
-    return tensor.to(device=device, dtype=dtype)
-
-
-def _station_arrays_to_device(station_arrays, device, cfg):
-    compute_dtype = _device_dtype(getattr(cfg, "gpu_compute_dtype", "float32"))
-    try:
-        return {
-            "_device_preloaded": True,
-            "tp_rel": _to_device_once(station_arrays["tp_rel"], device=device, dtype=torch.float32),
-            "ts_rel": _to_device_once(station_arrays["ts_rel"], device=device, dtype=torch.float32),
-            "has_p": _to_device_once(station_arrays["has_p"], device=device, dtype=torch.bool),
-            "has_s": _to_device_once(station_arrays["has_s"], device=device, dtype=torch.bool),
-            "p_data": _to_device_once(station_arrays["p_data"], device=device, dtype=compute_dtype),
-            "s_data": _to_device_once(station_arrays["s_data"], device=device, dtype=compute_dtype),
-        }
-    except Exception:
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        raise
-
-
-def _is_cuda_oom(exc):
-    if isinstance(exc, torch.cuda.OutOfMemoryError):
-        return True
-    return "out of memory" in str(exc).lower()
-
-
-def _normalized_xcorr(data_windows, temp_windows):
-    batch_size, channels, temp_len = temp_windows.shape
-    if data_windows.dtype == torch.float16:
-        # Keep half-precision reductions and convolution below fp16's range.
-        scale = torch.maximum(
-            data_windows.abs().amax(dim=-1, keepdim=True),
-            temp_windows.abs().amax(dim=-1, keepdim=True),
-        ).clamp_min(torch.finfo(torch.float16).tiny)
-        data_windows = data_windows / scale
-        temp_windows = temp_windows / scale
-    data_windows = data_windows.contiguous()
-    temp_windows = temp_windows.contiguous()
-
-    # ===============================
-    # 1️⃣ 计算 sliding mean（data）
-    # ===============================
-    data_cum = F.pad(torch.cumsum(data_windows, dim=-1), (1, 0))
-    data_mean = (data_cum[..., temp_len:] - data_cum[..., :-temp_len]) / temp_len
-
-    # ===============================
-    # 2️⃣ template 去均值
-    # ===============================
-    temp_mean = temp_windows.mean(dim=-1, keepdim=True)
-    temp_zero = temp_windows - temp_mean
-
-    # ===============================
-    # 3️⃣ 原始互相关（用去均值 template）
-    # ===============================
-    raw_cc = F.conv1d(
-        data_windows.reshape(1, batch_size * channels, data_windows.shape[-1]),
-        temp_zero.reshape(batch_size * channels, 1, temp_len),
-        groups=batch_size * channels,
-    ).reshape(batch_size, channels, -1)
-
-    # 去掉 conv1d 对齐产生的第一个点（和你原来一致）
-    raw_cc = raw_cc[..., 1:]
-
-    # ===============================
-    # 4️⃣ 修正 numerator（减去 data_mean * sum(temp)）
-    # ===============================
-    # 因为：
-    # sum((x - μx)(t - μt)) =
-    # sum(x * t_zero) - μx * sum(t_zero)
-    temp_zero_sum = temp_zero.sum(dim=-1, keepdim=True)
-    raw_cc = raw_cc - data_mean[..., 1:] * temp_zero_sum
-
-    # ===============================
-    # 5️⃣ data 方差（滑动）
-    # ===============================
-    data_sq_cum = F.pad(torch.cumsum(data_windows * data_windows, dim=-1), (1, 0))
-    data_sq = data_sq_cum[..., temp_len:] - data_sq_cum[..., :-temp_len]
-
-    # Var(x) = E[x^2] - μ^2
-    data_var = data_sq / temp_len - data_mean**2
-    data_std = torch.sqrt(torch.clamp(data_var, min=0.0))
-
-    # 对齐
-    data_std = data_std[..., 1:]
-
-    # ===============================
-    # 6️⃣ template 方差
-    # ===============================
-    temp_var = (temp_zero * temp_zero).sum(dim=-1, keepdim=True) / temp_len
-    temp_std = torch.sqrt(torch.clamp(temp_var, min=0.0))
-
-    # ===============================
-    # 7️⃣ ZNCC
-    # ===============================
-    cc = raw_cc / (data_std * temp_std * temp_len)
-
-    cc[~torch.isfinite(cc)] = 0.0
-
-    return cc.mean(dim=1)
-
-
-def _scc_metrics(cc, cfg):
-    """Return the absolute primary peak and the enabled CC/SCC quality mask."""
-    abs_cc = torch.abs(cc)
-    cc_max, lag_idx = torch.max(abs_cc, dim=-1)
-    quality_pass = torch.ones_like(cc_max, dtype=torch.bool)
-
-    cc_thres = getattr(cfg, "cc_thres", None)
-    if cc_thres is not None:
-        quality_pass &= cc_max >= float(cc_thres)
-
-    scc_thres = getattr(cfg, "scc_thres", None)
-    if scc_thres is not None:
-        separation_samples = max(
-            1,
-            int(round(float(cfg.secondary_peak_separation) * float(cfg.samp_rate))),
-        )
-        lag_axis = torch.arange(cc.shape[-1], device=cc.device)[None, :]
-        background_mask = torch.abs(lag_axis - lag_idx[:, None]) > separation_samples
-        background = abs_cc.masked_fill(~background_mask, torch.nan)
-        background_median = torch.nanmedian(background, dim=-1).values
-        background_mad = torch.nanmedian(
-            torch.abs(background - background_median[:, None]), dim=-1
-        ).values
-        background_mad = torch.clamp(
-            background_mad, min=torch.finfo(background_mad.dtype).eps
-        )
-        scc = (cc_max - background_median) / background_mad
-        quality_pass &= scc >= float(scc_thres)
-
-    return cc_max, lag_idx, quality_pass
-
-
-def compute_phase_batch(station_arrays, pair_task, batch_slice, phase_name, phase_specs, cfg, device):
-    if station_arrays.get("_device_preloaded", False):
-        return compute_phase_batch_preloaded(station_arrays, pair_task, batch_slice, phase_name, phase_specs, cfg, device)
-    return compute_phase_batch_cpu(station_arrays, pair_task, batch_slice, phase_name, phase_specs, cfg, device)
-
-
-def compute_phase_batch_preloaded(station_arrays, pair_task, batch_slice, phase_name, phase_specs, cfg, device):
-    phase_spec = phase_specs[phase_name]
-    row_a = torch.as_tensor(pair_task["row_a"][batch_slice], dtype=torch.long, device=device)
-    row_b = torch.as_tensor(pair_task["row_b"][batch_slice], dtype=torch.long, device=device)
-    if phase_name == "P":
-        valid = station_arrays["has_p"].index_select(0, row_a) & station_arrays["has_p"].index_select(0, row_b)
-        phase_rel = station_arrays["tp_rel"]
-        phase_store = station_arrays["p_data"]
-    else:
-        valid = station_arrays["has_s"].index_select(0, row_a) & station_arrays["has_s"].index_select(0, row_b)
-        phase_rel = station_arrays["ts_rel"]
-        phase_store = station_arrays["s_data"]
-
-    if not torch.any(valid):
-        return None
-
-    batch_indices = torch.nonzero(valid, as_tuple=False).squeeze(-1)
-    row_a_valid = row_a.index_select(0, batch_indices)
-    row_b_valid = row_b.index_select(0, batch_indices)
-
-    data_windows = phase_store.index_select(0, row_a_valid)
-    temp_source = phase_store.index_select(0, row_b_valid)
-    temp_windows = temp_source[..., phase_spec["temp_start"] : phase_spec["temp_end"]]
-
-    cc = _normalized_xcorr(data_windows, temp_windows)
-    cc_max, lag_idx, quality_pass = _scc_metrics(cc, cfg)
-
-    dt = (
-        phase_rel.index_select(0, row_a_valid)
-        + phase_spec["tt_shift"]
-        + lag_idx.to(torch.float32) / cfg.samp_rate
-        - phase_rel.index_select(0, row_b_valid)
-    )
-
-    keep = quality_pass & (torch.abs(dt) <= phase_spec["dt_limit"])
-    if not torch.any(keep):
-        return None
-
-    return {
-        "indices": batch_indices[keep].detach().cpu().numpy(),
-        "dt": dt[keep].detach().cpu().numpy(),
-        "cc": cc_max[keep].to(torch.float32).detach().cpu().numpy(),
-    }
-
-
-def compute_phase_batch_cpu(station_arrays, pair_task, batch_slice, phase_name, phase_specs, cfg, device):
-    phase_spec = phase_specs[phase_name]
-    row_a = pair_task["row_a"][batch_slice]
-    row_b = pair_task["row_b"][batch_slice]
-    if phase_name == "P":
-        valid = station_arrays["has_p"][row_a] & station_arrays["has_p"][row_b]
-        phase_rel = station_arrays["tp_rel"]
-        phase_store = station_arrays["p_data"]
-    else:
-        valid = station_arrays["has_s"][row_a] & station_arrays["has_s"][row_b]
-        phase_rel = station_arrays["ts_rel"]
-        phase_store = station_arrays["s_data"]
-
-    if not np.any(valid):
-        return None
-
-    batch_indices = np.nonzero(valid)[0]
-    row_a_valid = row_a[valid]
-    row_b_valid = row_b[valid]
-    compute_dtype = _device_dtype(getattr(cfg, "gpu_compute_dtype", "float32"))
-
-    data_windows = _to_device(phase_store[row_a_valid], device=device, dtype=compute_dtype)
-    temp_source = _to_device(phase_store[row_b_valid], device=device, dtype=compute_dtype)
-    temp_windows = temp_source[..., phase_spec["temp_start"] : phase_spec["temp_end"]]
-
-    cc = _normalized_xcorr(data_windows, temp_windows)
-    cc_max, lag_idx, quality_pass = _scc_metrics(cc, cfg)
-
-    dt = (
-        _to_device(phase_rel[row_a_valid], device=device, dtype=torch.float32)
-        + phase_spec["tt_shift"]
-        + lag_idx.to(torch.float32) / cfg.samp_rate
-        - _to_device(phase_rel[row_b_valid], device=device, dtype=torch.float32)
-    )
-
-    keep = quality_pass & (torch.abs(dt) <= phase_spec["dt_limit"])
-    if not torch.any(keep):
-        return None
-
-    keep_indices = batch_indices[keep.detach().cpu().numpy()]
-    return {
-        "indices": keep_indices,
-        "dt": dt[keep].detach().cpu().numpy(),
-        "cc": cc_max[keep].to(torch.float32).detach().cpu().numpy(),
-    }
-
-
-def _encode_decimal6(values):
-    values = np.asarray(values, dtype=np.float64)
-    if not np.all(np.isfinite(values)):
-        raise ValueError("Observation values must be finite.")
-    magnitude = np.rint(np.abs(values) * 1_000_000.0)
-    if np.any(magnitude > np.iinfo(np.int32).max):
-        raise ValueError("Observation value exceeds the native record range.")
-    encoded = magnitude.astype(np.uint32)
-    encoded |= np.signbit(values).astype(np.uint32) << np.uint32(31)
-    return encoded
-
-
-def _write_native_phase_records(
-    fout,
-    pair_task,
-    start,
-    result,
-    event_ids_numeric,
-    station_id,
-    phase_id,
-):
-    if result is None:
-        return 0
-
-    pair_indices = start + np.asarray(result["indices"], dtype=np.int64)
-    if "event_idx_a" in pair_task:
-        if event_ids_numeric is None:
-            raise RuntimeError("Prepared task uses event indices, but manifest is missing numeric event_ids.")
-        event_a = event_ids_numeric[pair_task["event_idx_a"][pair_indices]]
-        event_b = event_ids_numeric[pair_task["event_idx_b"][pair_indices]]
-    else:
-        event_a = np.asarray(pair_task["data_evid"][pair_indices], dtype=np.uint64)
-        event_b = np.asarray(pair_task["temp_evid"][pair_indices], dtype=np.uint64)
-
-    event_limit = np.uint64(1 << _NATIVE_EVENT_BITS)
-    if np.any(event_a >= event_limit) or np.any(event_b >= event_limit):
-        raise ValueError(f"Event ids must be non-negative integers below {int(event_limit)}.")
-
-    records = np.empty(len(pair_indices), dtype=_NATIVE_RECORD_DTYPE)
-    pair_key = (event_a << np.uint64(_NATIVE_EVENT_BITS)) | event_b
-    records["key"] = (
-        (pair_key << np.uint64(_NATIVE_STATION_PHASE_BITS))
-        | np.uint64(station_id << 1)
-        | np.uint64(phase_id)
-    )
-    records["dt"] = _encode_decimal6(result["dt"])
-    records["cc"] = _encode_decimal6(result["cc"])
-    records.tofile(fout)
-    return len(records)
-
-
-def run_station_gpu_worker(gpu_id, assigned_stations, station_tasks, zarr_path, output_prefix, cfg):
-    torch.cuda.set_device(gpu_id)
-    device = torch.device(f"cuda:{gpu_id}")
-    batch_size = max(1, int(getattr(cfg, "gpu_station_pair_batch_size", 32768)))
-    log_every_n_stations = max(0, int(getattr(cfg, "gpu_log_every_n_stations", 0)))
-    preload_station_data = bool(getattr(cfg, "gpu_preload_station_data", True))
-    preload_fallback_to_cpu = bool(getattr(cfg, "gpu_preload_fallback_to_cpu", True))
-    phase_specs = get_phase_specs(cfg)
-    task_manifest = None
-    event_ids = None
-    if isinstance(station_tasks, (str, os.PathLike)):
-        task_manifest = load_gpu_input_manifest(station_tasks)
-        event_ids = task_manifest.get("event_ids")
-    event_ids_numeric = None
-    if event_ids is not None:
-        try:
-            event_ids_numeric = np.asarray(event_ids, dtype=np.uint64)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Native observation output requires numeric event ids.") from exc
-
-    station_file = cfg.fsta
-    if not os.path.isabs(station_file):
-        station_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), station_file)
-    station_names = sorted(read_fsta(station_file))
-    if len(station_names) > (1 << (_NATIVE_STATION_PHASE_BITS - 1)):
-        raise ValueError("Native observation output supports at most 1024 stations.")
-    station_to_id = {station: idx for idx, station in enumerate(station_names)}
-
-    zroot = zarr.open_group(zarr_path, mode="r")
-    stations_root = zroot["stations"]
-    part_path = f"{output_prefix}.gpu{gpu_id}.obsbin"
-    observation_count = 0
-
-    with open(part_path, "wb") as fout:
-        iterator = tqdm(assigned_stations, position=gpu_id, desc=f"GPU {gpu_id}", leave=False)
-        for station_idx, station in enumerate(iterator, start=1):
-            try:
-                station_id = station_to_id[station]
-            except KeyError as exc:
-                raise KeyError(f"Station {station} is missing from {station_file}.") from exc
-            station_arrays = _station_arrays_from_group(stations_root[station])
-            station_data_on_gpu = False
-            if preload_station_data:
-                try:
-                    station_arrays_gpu = _station_arrays_to_device(station_arrays, device=device, cfg=cfg)
-                    del station_arrays
-                    station_arrays = station_arrays_gpu
-                    station_data_on_gpu = True
-                except Exception as exc:
-                    if not (_is_cuda_oom(exc) and preload_fallback_to_cpu):
-                        raise
-                    torch.cuda.empty_cache()
-                    print(
-                        f"[GPU {gpu_id}] station {station} did not fit in GPU memory; "
-                        "falling back to CPU batch transfers."
-                    )
-
-            if task_manifest is None:
-                pair_task_iter = (station_tasks[station],)
-                station_pair_count = len(station_tasks[station]["row_a"])
-            else:
-                pair_task_iter = iter_station_pair_tasks(station_tasks, station, task_manifest)
-                station_pair_count = int(task_manifest["stations"][station]["num_pairs"])
-            if log_every_n_stations and station_idx % log_every_n_stations == 0:
-                print(
-                    f"[GPU {gpu_id}] station {station_idx}/{len(assigned_stations)} "
-                    f"{station}: {station_pair_count} pairs, "
-                    f"station_data={'gpu' if station_data_on_gpu else 'cpu'}"
-                )
-
-            for pair_task in pair_task_iter:
-                num_pairs = len(pair_task["row_a"])
-                for start in range(0, num_pairs, batch_size):
-                    stop = min(start + batch_size, num_pairs)
-                    batch_slice = slice(start, stop)
-
-                    p_result = compute_phase_batch(
-                        station_arrays=station_arrays,
-                        pair_task=pair_task,
-                        batch_slice=batch_slice,
-                        phase_name="P",
-                        phase_specs=phase_specs,
-                        cfg=cfg,
-                        device=device,
-                    )
-                    observation_count += _write_native_phase_records(
-                        fout=fout,
-                        pair_task=pair_task,
-                        start=start,
-                        result=p_result,
-                        event_ids_numeric=event_ids_numeric,
-                        station_id=station_id,
-                        phase_id=0,
-                    )
-
-                    s_result = compute_phase_batch(
-                        station_arrays=station_arrays,
-                        pair_task=pair_task,
-                        batch_slice=batch_slice,
-                        phase_name="S",
-                        phase_specs=phase_specs,
-                        cfg=cfg,
-                        device=device,
-                    )
-                    observation_count += _write_native_phase_records(
-                        fout=fout,
-                        pair_task=pair_task,
-                        start=start,
-                        result=s_result,
-                        event_ids_numeric=event_ids_numeric,
-                        station_id=station_id,
-                        phase_id=1,
-                    )
-
-            del station_arrays
-    print(
-        f"[GPU {gpu_id}] wrote {observation_count} native observations "
-        f"({os.path.getsize(part_path) / 1024**3:.2f} GiB) to {part_path}"
-    )
+    return _impl(*args, **kwargs)
 
 
 def validate_phase_store(root):

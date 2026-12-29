@@ -38,6 +38,13 @@ class Config(object):
         # GPU execution
         self.gpu_station_pair_batch_size = 8192  # Station-pair correlations per GPU batch
         self.gpu_compute_dtype = "float32"      # CC compute precision
+        self.gpu_cc_method = "auto"             # CC backend: "conv1d", "fft", or "auto"
+        self.gpu_fft_cache = True               # Cache per-station FFT spectra & sliding stats on GPU
+        self.gpu_fft_size = "fast"              # FFT length rounding: "fast" (smooth) or "pow2"
+        self.gpu_fft_cache_max_fraction = 0.5   # Max fraction of free VRAM used by FFT cache
+        self.gpu_cudnn_benchmark = False        # Enable cuDNN autotuner for conv1d
+        self.gpu_allow_tf32 = False             # Allow TF32 on Ampere+ GPUs for conv1d
+        self.gpu_dynamic_schedule = True        # Dynamically feed stations to GPUs via a shared queue
         self.gpu_log_every_n_stations = 0        # Log interval; 0 disables per-station logs
         self.gpu_preload_station_data = True    # Keep each station's waveform arrays on GPU
         self.gpu_preload_fallback_to_cpu = True # On GPU OOM, retry with per-batch transfers

@@ -49,7 +49,7 @@ The result is `output/output_dir/dt_all.cc`. Step 0 writes atomic station-day ch
 
 ## Configuration
 
-Edit `config.py` for input paths, waveform processing, event-pair criteria, quality thresholds, and GPU execution. `cc_thres` filters by absolute CC peak and `scc_thres` filters by peak contrast against the correlation background. Either can be set to `None` to disable that filter.
+Edit `config.py` for input paths, waveform processing, event-pair criteria, quality thresholds, and GPU execution. `cc_thres` filters by absolute CC peak and `scc_thres` filters by peak contrast against the correlation background. Either can be set to `None` to disable that filter. Step 2 supports `conv1d`, cached `fft`, or `auto` CC backends (`--cc-method`) and dynamic multi-GPU station scheduling (pass `--static-schedule` to use static assignment).
 
 ## Tips
 

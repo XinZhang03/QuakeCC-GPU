@@ -90,6 +90,7 @@ def config_snapshot(cfg):
         "samp_rate",
         "gpu_station_pair_batch_size",
         "gpu_compute_dtype",
+        "gpu_cc_method",
     ]
     return {key: getattr(cfg, key) for key in keys}
 

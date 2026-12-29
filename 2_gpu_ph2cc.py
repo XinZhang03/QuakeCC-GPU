@@ -5,21 +5,27 @@ import argparse
 import os
 import sys
 import subprocess
+import time
 import warnings
 
 import torch
 import torch.multiprocessing as mp
 import zarr
+from tqdm import tqdm
 
 import config
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(SCRIPT_DIR, "src")
 sys.path.insert(0, SRC_DIR)
 
+from gpu_cc import (
+    CC_METHODS,
+    resolve_project_path,
+    run_station_gpu_worker,
+)
 from gpu_utils import (
     get_station_pair_counts,
     load_gpu_input_manifest,
-    run_station_gpu_worker,
     split_station_counts_for_gpus,
     validate_phase_store,
 )
@@ -36,7 +42,7 @@ NATIVE_MERGE_BINARY = os.path.join(SCRIPT_DIR, "bin", "merge_obs")
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Multi-GPU dt.cc from prepared GPU input tasks.")
-    parser.add_argument("--task-dir", default=cfg.gpu_input_dir, help="Directory created by 2_prepare_gpu_input.py.")
+    parser.add_argument("--task-dir", default=cfg.gpu_input_dir, help="Directory created by 1_prepare_gpu_input.py.")
     parser.add_argument("--fsta", default=None, help="Station file; defaults to the path in the task manifest.")
     parser.add_argument(
         "--zarr-path",
@@ -57,6 +63,17 @@ def parse_args():
         "--gpus",
         default=None,
         help="Comma-separated GPU ids, e.g. 0,1,2. Default: all visible GPUs.",
+    )
+    parser.add_argument(
+        "--cc-method",
+        default=None,
+        choices=CC_METHODS,
+        help="Override cfg.gpu_cc_method (conv1d, fft, or auto).",
+    )
+    parser.add_argument(
+        "--static-schedule",
+        action="store_true",
+        help="Use static per-GPU station assignment instead of a shared dynamic queue.",
     )
     parser.add_argument("--merge-threads", type=int, default=30, help="CPU threads for native merge.")
     parser.add_argument(
@@ -120,9 +137,7 @@ def merge_native_observation_files(output_path, gpu_ids, args):
     if invalid:
         raise RuntimeError(f"Invalid native observation file sizes: {invalid}")
 
-    station_file = cfg.fsta
-    if not os.path.isabs(station_file):
-        station_file = os.path.join(SCRIPT_DIR, station_file)
+    station_file = resolve_project_path(cfg.fsta)
     command = [
         build_native_merger(),
         "--binary-input",
@@ -158,6 +173,10 @@ def main():
     manifest = load_gpu_input_manifest(args.task_dir)
     zarr_path = args.zarr_path or manifest.get("zarr_path") or cfg.zarr_root
     cfg.fsta = args.fsta or manifest.get("fsta") or cfg.fsta
+    if args.cc_method is not None:
+        cfg.gpu_cc_method = args.cc_method
+    if args.static_schedule:
+        cfg.gpu_dynamic_schedule = False
     output_path = resolve_output_path(args)
     station_counts = get_station_pair_counts(manifest)
 
@@ -165,22 +184,27 @@ def main():
     if not gpu_ids:
         raise RuntimeError("No GPU ids were provided.")
 
-    gpu_assignment = split_station_counts_for_gpus(station_counts, gpu_ids)
+    use_dynamic = bool(getattr(cfg, "gpu_dynamic_schedule", True)) and len(gpu_ids) > 1
 
     print(f"Prepared input: {args.task_dir}")
     print(f"Opening Zarr store: {zarr_path}")
     print(f"Output path: {output_path}")
     root = zarr.open_group(zarr_path, mode="r")
     validate_phase_store(root)
+    total_station_pairs = int(manifest.get("total_station_pairs", sum(station_counts.values())))
     print(f"Usable events: {manifest.get('num_usable_records', '<unknown>')}")
     print(f"Candidate pairs: {manifest.get('num_candidate_pairs', '<unknown>')}")
     print(f"Active stations: {manifest.get('num_stations', len(station_counts))}")
-    print(f"Station-pair tasks: {manifest.get('total_station_pairs', sum(station_counts.values()))}")
+    print(f"Station-pair tasks: {total_station_pairs}")
     cc_label = f"CC >= {cfg.cc_thres:g}" if cfg.cc_thres is not None else "CC threshold disabled"
     scc_label = f"SCC >= {cfg.scc_thres:g}" if cfg.scc_thres is not None else "SCC threshold disabled"
     print(
         f"Phase QC: {cc_label}; {scc_label}; "
         f"background peak exclusion = +/-{cfg.secondary_peak_separation:g} s"
+    )
+    print(
+        f"CC backend: {getattr(cfg, 'gpu_cc_method', 'conv1d')} "
+        f"(dtype={cfg.gpu_compute_dtype}, schedule={'dynamic' if use_dynamic else 'static'})"
     )
     print(f"Using GPUs: {gpu_ids}")
     for gpu_id in gpu_ids:
@@ -198,27 +222,69 @@ def main():
 
     build_native_merger()
 
-    mp.set_start_method("spawn", force=True)
+    ctx = mp.get_context("spawn")
     workers = []
     active_gpu_ids = []
-    for gpu_id in gpu_ids:
-        assigned_stations = gpu_assignment.get(gpu_id, [])
-        if not assigned_stations:
-            continue
-        process = mp.Process(
-            target=run_station_gpu_worker,
-            args=(
-                gpu_id,
-                assigned_stations,
-                args.task_dir,
-                zarr_path,
-                output_path,
-                cfg,
-            ),
+    progress = ctx.Value("q", 0)
+
+    if use_dynamic:
+        sorted_stations = sorted(
+            station_counts.keys(), key=lambda station: station_counts[station], reverse=True
         )
-        process.start()
-        workers.append(process)
-        active_gpu_ids.append(gpu_id)
+        active_gpu_ids = list(gpu_ids[: len(sorted_stations)])
+        station_queue = ctx.Queue()
+        for station in sorted_stations:
+            station_queue.put(station)
+        for _ in active_gpu_ids:
+            station_queue.put(None)
+        for gpu_id in active_gpu_ids:
+            process = ctx.Process(
+                target=run_station_gpu_worker,
+                args=(
+                    gpu_id,
+                    station_queue,
+                    args.task_dir,
+                    zarr_path,
+                    output_path,
+                    cfg,
+                    progress,
+                ),
+            )
+            process.start()
+            workers.append(process)
+    else:
+        gpu_assignment = split_station_counts_for_gpus(station_counts, gpu_ids)
+        for gpu_id in gpu_ids:
+            assigned_stations = gpu_assignment.get(gpu_id, [])
+            if not assigned_stations:
+                continue
+            process = ctx.Process(
+                target=run_station_gpu_worker,
+                args=(
+                    gpu_id,
+                    assigned_stations,
+                    args.task_dir,
+                    zarr_path,
+                    output_path,
+                    cfg,
+                    progress,
+                ),
+            )
+            process.start()
+            workers.append(process)
+            active_gpu_ids.append(gpu_id)
+
+    with tqdm(total=total_station_pairs, desc="GPU CC", unit="pair") as bar:
+        last = 0
+        while any(process.is_alive() for process in workers):
+            current = progress.value
+            if current > last:
+                bar.update(current - last)
+                last = current
+            time.sleep(0.1)
+        current = progress.value
+        if current > last:
+            bar.update(current - last)
 
     for process in workers:
         process.join()
